@@ -276,8 +276,12 @@ def validar_consulta(qs):
     if len(qs) > 20000:
         return False, "consulta grande demais"
     q = urllib.parse.parse_qs(qs, keep_blank_values=False)
-    if not set(q) <= OM_PARAMS or "latitude" not in q or "longitude" not in q or any(len(v) != 1 for v in q.values()):
-        return False, "parâmetros não permitidos"
+    if not set(q) <= OM_PARAMS:
+        return False, "parâmetro não permitido: " + ", ".join(sorted(set(q) - OM_PARAMS))
+    if "latitude" not in q or "longitude" not in q:
+        return False, "faltam latitude e longitude no endereço"
+    if any(len(v) != 1 for v in q.values()):
+        return False, "parâmetro repetido"
     try:
         lats = [float(x) for x in q["latitude"][0].split(",")]
         lons = [float(x) for x in q["longitude"][0].split(",")]
