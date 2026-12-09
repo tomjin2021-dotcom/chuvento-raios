@@ -21,12 +21,20 @@ Na internet (ex.: Render): crie um "Web Service" com Build Command  pip install 
 e Start Command  python glm_raios.py . O script usa sozinho a porta PORT do Render e responde em
 /raios.json (já com gzip e CORS liberado).
 
+Também faz o CACHE DO OPEN-METEO: o mapa pede a previsão em /v1/forecast neste servidor, que guarda
+a resposta (padrão: 6 h) e a entrega a todos os visitantes. Assim o site gasta poucas chamadas do
+Open-Meteo, não importa quantas pessoas abram o mapa. Variáveis de ambiente (opcionais):
+    OM_TTL_MIN=360         minutos que uma resposta vale (padrão 360)
+    OM_ORCAMENTO_DIA=7000  máximo de "chamadas" ao Open-Meteo por dia (a cota gratuita é 10.000)
+    OM_IP_POR_HORA=60      pedidos novos por visitante por hora
+
 Fonte dos dados: GOES-R Series GLM L2 LCFA, NOAA/NCEI (acesso livre).
 Cite sempre: "Raios: GOES-R GLM, NOAA/NCEI".
 """
 import argparse
 import gzip
 import json
+import math
 import os
 import re
 import sys
@@ -36,6 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -245,13 +254,192 @@ class Coletor:
         os.replace(tmp, self.saida)
 
 
+
+# ---------------------------------------------------------------- cache do Open-Meteo (proxy)
+OM_BASE = "https://api.open-meteo.com"
+OM_TTL = int(os.environ.get("OM_TTL_MIN", "360")) * 60
+OM_ORCAMENTO_DIA = int(os.environ.get("OM_ORCAMENTO_DIA", "7000"))
+OM_IP_POR_HORA = int(os.environ.get("OM_IP_POR_HORA", "60"))
+OM_POR_MIN, OM_POR_HORA = 450, 4000          # folga sob os limites gratuitos (600/min, 5.000/h)
+OM_STALE_MAX = 24 * 3600                      # resposta velha ainda serve por até 24 h (enquanto atualiza)
+OM_PARAMS = {"latitude", "longitude", "hourly", "daily", "current", "timezone", "forecast_days"}
+OM_VARS = {
+    "wind_speed_10m", "wind_direction_10m", "temperature_2m", "precipitation", "weather_code", "cape", "cloud_cover",
+    "precipitation_probability", "pressure_msl", "apparent_temperature", "relative_humidity_2m",
+    "temperature_2m_max", "temperature_2m_min", "precipitation_sum", "precipitation_probability_max",
+    "sunrise", "sunset", "uv_index_max",
+}
+
+
+def validar_consulta(qs):
+    """Aceita só o tipo de pedido que o mapa faz. Devolve (True, (chave, url_open_meteo, peso)) ou (False, motivo)."""
+    if len(qs) > 20000:
+        return False, "consulta grande demais"
+    q = urllib.parse.parse_qs(qs, keep_blank_values=False)
+    if not set(q) <= OM_PARAMS or "latitude" not in q or "longitude" not in q or any(len(v) != 1 for v in q.values()):
+        return False, "parâmetros não permitidos"
+    try:
+        lats = [float(x) for x in q["latitude"][0].split(",")]
+        lons = [float(x) for x in q["longitude"][0].split(",")]
+    except ValueError:
+        return False, "coordenadas inválidas"
+    if len(lats) != len(lons) or not 1 <= len(lats) <= 200:
+        return False, "número de pontos inválido (1 a 200)"
+    if any(not -70 <= a <= 25 for a in lats) or any(not -110 <= o <= 5 for o in lons):
+        return False, "fora da área do mapa"
+    nvars = 0
+    for k in ("hourly", "daily", "current"):
+        if k in q:
+            nomes = q[k][0].split(",")
+            if not nomes or any(n not in OM_VARS for n in nomes):
+                return False, "variável não permitida"
+            nvars += len(nomes)
+    if nvars == 0:
+        return False, "nenhuma variável pedida"
+    fd = q.get("forecast_days", ["7"])[0]
+    if not fd.isdigit() or not 1 <= int(fd) <= 7:
+        return False, "forecast_days inválido"
+    tz = q.get("timezone", ["UTC"])[0]
+    if len(tz) > 40 or not re.fullmatch(r"auto|UTC|[A-Za-z_]+(/[A-Za-z_+\-0-9]+)*", tz):
+        return False, "timezone inválido"
+    if len(lats) == 1:   # pedido de um ponto só: arredonda (~1 km) para vários cliques próximos usarem a mesma resposta
+        q["latitude"], q["longitude"] = ["%.2f" % lats[0]], ["%.2f" % lons[0]]
+    itens = sorted((k, v[0]) for k, v in q.items())
+    canon = urllib.parse.urlencode(itens, safe=",/", quote_via=urllib.parse.quote)
+    peso = len(lats) * max(1, math.ceil(nvars / 10))
+    return True, (canon, OM_BASE + "/v1/forecast?" + canon, peso)
+
+
+class CacheOpenMeteo:
+    def __init__(self, ttl=OM_TTL):
+        self.ttl = ttl
+        self.lock = threading.Lock()
+        self.itens, self.emvoo = {}, {}
+        self.dia, self.gasto_dia = None, 0
+        self.jan_min, self.jan_h, self.por_ip = deque(), deque(), {}
+        self.upstream = self._upstream_real
+        self.dormir = time.sleep
+        self.stats = {"hit": 0, "stale": 0, "miss": 0, "chamadas": 0}
+
+    @staticmethod
+    def _upstream_real(url):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "chuvento-cache/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, b""
+        except Exception:
+            return 0, b""
+
+    def _orcamento_ok(self, peso):          # chamar com self.lock
+        hoje = datetime.now(UTC).date()
+        if self.dia != hoje:
+            self.dia, self.gasto_dia = hoje, 0
+        limite = time.time() - 3600
+        while self.jan_h and self.jan_h[0][0] < limite:
+            self.jan_h.popleft()
+        return self.gasto_dia + peso <= OM_ORCAMENTO_DIA and sum(w for _, w in self.jan_h) + peso <= OM_POR_HORA
+
+    def _ip_ok(self, ip):                   # chamar com self.lock
+        d, agora = self.por_ip.setdefault(ip, deque()), time.time()
+        while d and d[0] < agora - 3600:
+            d.popleft()
+        if len(d) >= OM_IP_POR_HORA:
+            return False
+        d.append(agora)
+        if len(self.por_ip) > 5000:
+            self.por_ip = {k: v for k, v in self.por_ip.items() if v and v[-1] > agora - 3600}
+        return True
+
+    def _ritmo(self, peso):
+        """Espera até caber no limite por minuto e registra o gasto."""
+        while True:
+            with self.lock:
+                agora = time.time()
+                while self.jan_min and self.jan_min[0][0] < agora - 60:
+                    self.jan_min.popleft()
+                if not self.jan_min or sum(w for _, w in self.jan_min) + peso <= OM_POR_MIN:
+                    self.jan_min.append((agora, peso))
+                    self.jan_h.append((agora, peso))
+                    self.gasto_dia += peso
+                    self.stats["chamadas"] += peso
+                    return
+                espera = self.jan_min[0][0] + 60 - agora
+            self.dormir(min(max(espera, .2), 5))
+
+    def _buscar(self, chave, url, peso, ev):
+        try:
+            self._ritmo(peso)
+            st, corpo = self.upstream(url)
+            if st == 200 and corpo[:1] in (b"{", b"["):
+                item = {"t": time.time(), "json": corpo, "gz": gzip.compress(corpo, 5)}
+                with self.lock:
+                    self.itens[chave] = item
+                    if len(self.itens) > 600:
+                        for k in sorted(self.itens, key=lambda k: self.itens[k]["t"])[:60]:
+                            self.itens.pop(k, None)
+            else:
+                log("aviso: Open-Meteo respondeu %s para um pedido de %d pontos" % (st, peso))
+        finally:
+            with self.lock:
+                self.emvoo.pop(chave, None)
+            ev.set()
+
+    @staticmethod
+    def _ok(it, estado):
+        return {"status": 200, "json": it["json"], "gz": it["gz"], "cache": estado}
+
+    @staticmethod
+    def _erro(codigo, msg, estado="ERRO"):
+        return {"status": codigo, "corpo": json.dumps({"erro": msg}).encode("utf-8"), "cache": estado}
+
+    def atende(self, qs, ip):
+        ok, res = validar_consulta(qs)
+        if not ok:
+            return self._erro(400, res)
+        chave, url, peso = res
+        agora, dono, ev = time.time(), False, None
+        with self.lock:
+            it = self.itens.get(chave)
+            if it and agora - it["t"] < self.ttl:
+                self.stats["hit"] += 1
+                return self._ok(it, "HIT")
+            if it and agora - it["t"] > OM_STALE_MAX:
+                it = None
+            ev = self.emvoo.get(chave)
+            if ev is None and self._orcamento_ok(peso) and (it is not None or self._ip_ok(ip)):
+                ev = self.emvoo[chave] = threading.Event()
+                dono = True
+        if it is not None:                  # resposta velha: entrega já e atualiza em segundo plano
+            self.stats["stale"] += 1
+            if dono:
+                threading.Thread(target=self._buscar, args=(chave, url, peso, ev), daemon=True).start()
+            return self._ok(it, "STALE")
+        if dono:
+            self.stats["miss"] += 1
+            self._buscar(chave, url, peso, ev)
+        elif ev is not None:
+            ev.wait(120)                    # outro visitante já está buscando a mesma coisa
+        else:
+            return self._erro(429, "limite de consultas atingido; tente de novo em alguns minutos")
+        with self.lock:
+            it = self.itens.get(chave)
+        return self._ok(it, "MISS") if it else self._erro(502, "Open-Meteo indisponível no momento")
+
+
+CACHE_OM = CacheOpenMeteo()
+
+
 # ---------------------------------------------------------------- servidor (CORS + gzip)
 class Servidor(BaseHTTPRequestHandler):
-    def _responde(self, codigo, corpo, tipo="application/json", gz=False, so_cabecalho=False):
+    def _responde(self, codigo, corpo, tipo="application/json", gz=False, so_cabecalho=False, extra=None, cache="public, max-age=10"):
         self.send_response(codigo)
         self.send_header("Content-Type", tipo + "; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "public, max-age=10")
+        self.send_header("Cache-Control", cache)
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.send_header("Vary", "Accept-Encoding")
         if gz:
             self.send_header("Content-Encoding", "gzip")
@@ -268,6 +456,19 @@ class Servidor(BaseHTTPRequestHandler):
             if "gzip" in self.headers.get("Accept-Encoding", ""):
                 return self._responde(200, ESTADO["gz"], gz=True, so_cabecalho=so_cabecalho)
             return self._responde(200, ESTADO["json"], so_cabecalho=so_cabecalho)
+        if caminho == "/v1/forecast":
+            if so_cabecalho:
+                return self._responde(200, b"", so_cabecalho=True)
+            ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or self.client_address[0]
+            r = CACHE_OM.atende(self.path.partition("?")[2], ip)
+            extra = {"X-Cache": r["cache"]}
+            if r["status"] != 200:
+                if r["status"] == 429:
+                    extra["Retry-After"] = "60"
+                return self._responde(r["status"], r["corpo"], extra=extra, cache="no-store")
+            if "gzip" in self.headers.get("Accept-Encoding", ""):
+                return self._responde(200, r["gz"], gz=True, extra=extra, cache="public, max-age=300")
+            return self._responde(200, r["json"], extra=extra, cache="public, max-age=300")
         if caminho in ("/", "/saude"):
             return self._responde(200, b"ok", "text/plain", so_cabecalho=so_cabecalho)
         self._responde(404, b"nao encontrado", "text/plain", so_cabecalho=so_cabecalho)
