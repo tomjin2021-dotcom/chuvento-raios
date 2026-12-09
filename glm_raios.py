@@ -27,6 +27,7 @@ Open-Meteo, não importa quantas pessoas abram o mapa. Variáveis de ambiente (o
     OM_TTL_MIN=360         minutos que uma resposta vale (padrão 360)
     OM_ORCAMENTO_DIA=7000  máximo de "chamadas" ao Open-Meteo por dia (a cota gratuita é 10.000)
     OM_IP_POR_HORA=60      pedidos novos por visitante por hora
+    OM_API_KEY=...         chave do plano pago do Open-Meteo (usa o servidor dedicado deles; necessária para uso comercial)
 
 Fonte dos dados: GOES-R Series GLM L2 LCFA, NOAA/NCEI (acesso livre).
 Cite sempre: "Raios: GOES-R GLM, NOAA/NCEI".
@@ -256,7 +257,8 @@ class Coletor:
 
 
 # ---------------------------------------------------------------- cache do Open-Meteo (proxy)
-OM_BASE = "https://api.open-meteo.com"
+OM_API_KEY = os.environ.get("OM_API_KEY", "").strip()
+OM_BASE = "https://customer-api.open-meteo.com" if OM_API_KEY else "https://api.open-meteo.com"
 OM_TTL = int(os.environ.get("OM_TTL_MIN", "360")) * 60
 OM_ORCAMENTO_DIA = int(os.environ.get("OM_ORCAMENTO_DIA", "7000"))
 OM_IP_POR_HORA = int(os.environ.get("OM_IP_POR_HORA", "60"))
@@ -311,7 +313,8 @@ def validar_consulta(qs):
     itens = sorted((k, v[0]) for k, v in q.items())
     canon = urllib.parse.urlencode(itens, safe=",/", quote_via=urllib.parse.quote)
     peso = len(lats) * max(1, math.ceil(nvars / 10))
-    return True, (canon, OM_BASE + "/v1/forecast?" + canon, peso)
+    url = OM_BASE + "/v1/forecast?" + canon + ("&apikey=" + urllib.parse.quote(OM_API_KEY) if OM_API_KEY else "")
+    return True, (canon, url, peso)
 
 
 class CacheOpenMeteo:
@@ -324,6 +327,8 @@ class CacheOpenMeteo:
         self.upstream = self._upstream_real
         self.dormir = time.sleep
         self.stats = {"hit": 0, "stale": 0, "miss": 0, "chamadas": 0}
+        self.ultimo_erro = ""
+        self.pausa_ate = 0.0
 
     @staticmethod
     def _upstream_real(url):
@@ -332,9 +337,13 @@ class CacheOpenMeteo:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
-            return e.code, b""
-        except Exception:
-            return 0, b""
+            try:
+                detalhe = e.read()[:200]
+            except Exception:
+                detalhe = b""
+            return e.code, detalhe
+        except Exception as e:
+            return 0, ("%s: %s" % (type(e).__name__, e)).encode("utf-8", "replace")[:200]
 
     def _orcamento_ok(self, peso):          # chamar com self.lock
         hoje = datetime.now(UTC).date()
@@ -376,7 +385,13 @@ class CacheOpenMeteo:
         try:
             self._ritmo(peso)
             st, corpo = self.upstream(url)
+            for espera in (4, 12):   # recusa (429), falha de rede ou erro 5xx: tenta de novo com espera
+                if st == 200 or st in (400, 401, 403, 404):
+                    break
+                self.dormir(espera)
+                st, corpo = self.upstream(url)
             if st == 200 and corpo[:1] in (b"{", b"["):
+                self.pausa_ate = 0.0
                 item = {"t": time.time(), "json": corpo, "gz": gzip.compress(corpo, 5)}
                 with self.lock:
                     self.itens[chave] = item
@@ -384,7 +399,9 @@ class CacheOpenMeteo:
                         for k in sorted(self.itens, key=lambda k: self.itens[k]["t"])[:60]:
                             self.itens.pop(k, None)
             else:
-                log("aviso: Open-Meteo respondeu %s para um pedido de %d pontos" % (st, peso))
+                self.pausa_ate = time.time() + 60   # não insiste por 1 minuto: os visitantes vão direto ao Open-Meteo nesse intervalo
+                self.ultimo_erro = "Open-Meteo respondeu %s %s" % (st or "(sem resposta)", corpo.decode("utf-8", "replace")[:150])
+                log("aviso: %s · pedido de %d pontos" % (self.ultimo_erro, peso))
         finally:
             with self.lock:
                 self.emvoo.pop(chave, None)
@@ -412,7 +429,8 @@ class CacheOpenMeteo:
             if it and agora - it["t"] > OM_STALE_MAX:
                 it = None
             ev = self.emvoo.get(chave)
-            if ev is None and self._orcamento_ok(peso) and (it is not None or self._ip_ok(ip)):
+            pausado = time.time() < self.pausa_ate
+            if ev is None and not pausado and self._orcamento_ok(peso) and (it is not None or self._ip_ok(ip)):
                 ev = self.emvoo[chave] = threading.Event()
                 dono = True
         if it is not None:                  # resposta velha: entrega já e atualiza em segundo plano
@@ -425,11 +443,13 @@ class CacheOpenMeteo:
             self._buscar(chave, url, peso, ev)
         elif ev is not None:
             ev.wait(120)                    # outro visitante já está buscando a mesma coisa
+        elif pausado:
+            return self._erro(503, "Open-Meteo recusou há instantes; nova tentativa em até 1 minuto (" + self.ultimo_erro + ")")
         else:
             return self._erro(429, "limite de consultas atingido; tente de novo em alguns minutos")
         with self.lock:
             it = self.itens.get(chave)
-        return self._ok(it, "MISS") if it else self._erro(502, "Open-Meteo indisponível no momento")
+        return self._ok(it, "MISS") if it else self._erro(502, "Open-Meteo indisponível no momento" + (" (" + self.ultimo_erro + ")" if self.ultimo_erro else ""))
 
 
 CACHE_OM = CacheOpenMeteo()
