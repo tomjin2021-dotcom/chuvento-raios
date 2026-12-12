@@ -112,6 +112,18 @@ CURRENT_OK = {"temperature_2m", "apparent_temperature", "relative_humidity_2m", 
 DAILY_OK = {"weather_code", "temperature_2m_max", "temperature_2m_min", "precipitation_sum", "precipitation_probability_max", "sunrise", "sunset", "uv_index_max"}
 
 
+def capaz(info):
+    """A previsão própria SABE responder este tipo de pedido (mesmo que ainda esteja carregando)?"""
+    la, lo = info["lats"], info["lons"]
+    if not (min(la) >= gfs.LAT_S and max(la) <= gfs.LAT_N and min(lo) >= gfs.LON_W - 360 and max(lo) <= gfs.LON_E - 360):
+        return False
+    if info.get("hourly") and not info.get("daily") and not info.get("current"):
+        return set(info["hourly"]) <= VARS_PROPRIAS and info.get("forecast_days", 7) <= 3
+    if not info.get("hourly") and (info.get("daily") or info.get("current")):
+        return len(la) == 1 and set(info.get("current_vars", [])) <= CURRENT_OK and set(info.get("daily_vars", [])) <= DAILY_OK and info.get("forecast_days", 7) <= 7
+    return False
+
+
 def pode(info):
     """Este pedido pode ser respondido só com o modelo próprio?"""
     if not ARMAZEM.pronto() or not ARMAZEM.cobre(info["lats"], info["lons"]):
@@ -329,10 +341,10 @@ class Atualizador(threading.Thread):
 
     def __init__(self):
         super().__init__(daemon=True)
-        self.fontes = []
+        # GFS primeiro: é mais rápido (≈1 min) e deixa o mapa pronto logo após um reinício; o ECMWF (melhor) entra em seguida e vence no mesmo ciclo
+        self.fontes = [("gfs", 1, gfs)]
         if ecmwf is not None:
             self.fontes.append(("ecmwf", 2, ecmwf))
-        self.fontes.append(("gfs", 1, gfs))
 
     def atualizar(self, nome, prioridade, mod):
         passos = list(range(0, HORAS + 1, 3))
@@ -358,12 +370,23 @@ class Atualizador(threading.Thread):
                 except Exception as e:
                     gfs.log("aviso: falha ao atualizar %s (%s: %s)" % (nome.upper(), type(e).__name__, e))
                     espera = 600
-            if ecmwf is not None:
-                try:
-                    self.atualizar_ext()
-                except Exception as e:
-                    gfs.log("aviso: falha na previsão estendida do ECMWF (%s: %s)" % (type(e).__name__, e))
-                    espera = 600
+            time.sleep(espera)
+
+
+class AtualizadorExt(threading.Thread):
+    """Dias 4 a 8, em paralelo com o resto, para o cartão de 7 dias ficar pronto logo após um reinício."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+
+    def run(self):
+        while True:
+            espera = 1200
+            try:
+                self.atualizar_ext()
+            except Exception as e:
+                gfs.log("aviso: falha na previsão estendida do ECMWF (%s: %s)" % (type(e).__name__, e))
+                espera = 600
             time.sleep(espera)
 
     def atualizar_ext(self):
@@ -383,4 +406,6 @@ def iniciar():
         return None
     t = Atualizador()
     t.start()
+    if ecmwf is not None:
+        AtualizadorExt().start()
     return t

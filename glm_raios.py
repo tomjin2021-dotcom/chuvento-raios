@@ -27,7 +27,8 @@ Open-Meteo, não importa quantas pessoas abram o mapa. Variáveis de ambiente (o
     OM_TTL_MIN=360         minutos que uma resposta vale (padrão 360)
     OM_ORCAMENTO_DIA=7000  máximo de "chamadas" ao Open-Meteo por dia (a cota gratuita é 10.000)
     OM_IP_POR_HORA=60      pedidos novos por visitante por hora
-    PREVISAO_PROPRIA=0     desliga a previsão própria (GFS/NOAA) e usa só o Open-Meteo
+    PREVISAO_PROPRIA=0     desliga a previsão própria (GFS/ECMWF) e volta a usar o Open-Meteo
+    OM_UPSTREAM=1          deixa o servidor consultar o Open-Meteo para pedidos que a previsão própria não atende (padrão: desligado)
     OM_API_KEY=...         chave do plano pago do Open-Meteo (usa o servidor dedicado deles; necessária para uso comercial)
 
 Fonte dos dados: GOES-R Series GLM L2 LCFA, NOAA/NCEI (acesso livre).
@@ -268,6 +269,7 @@ class Coletor:
 
 
 # ---------------------------------------------------------------- cache do Open-Meteo (proxy)
+OM_UPSTREAM = os.environ.get("OM_UPSTREAM", "0") == "1"    # chamar o Open-Meteo? Desligado: o servidor só responde com a previsão própria
 OM_API_KEY = os.environ.get("OM_API_KEY", "").strip()
 OM_BASE = "https://customer-api.open-meteo.com" if OM_API_KEY else "https://api.open-meteo.com"
 OM_TTL = int(os.environ.get("OM_TTL_MIN", "360")) * 60
@@ -443,8 +445,12 @@ class CacheOpenMeteo:
                 if PROPRIA.pode(info):
                     corpo, gz = PROPRIA.responder(info)
                     return {"status": 200, "json": corpo, "gz": gz, "cache": "OWN"}
+                if PROPRIA.capaz(info):      # ela sabe responder, mas ainda está carregando (ex.: logo após um reinício)
+                    return self._erro(503, "previsão própria carregando; tente em instantes", "CARREGANDO")   # não gasta a cota do Open-Meteo à toa
             except Exception as e:
                 log("aviso: previsão própria falhou, usando o Open-Meteo (%s: %s)" % (type(e).__name__, e))
+        if PROPRIA is not None and not OM_UPSTREAM:   # independente do Open-Meteo: o que a previsão própria não responde não é atendido
+            return self._erro(501, "pedido não atendido pela previsão própria")
         agora, dono, ev = time.time(), False, None
         with self.lock:
             it = self.itens.get(chave)
