@@ -27,6 +27,7 @@ Open-Meteo, não importa quantas pessoas abram o mapa. Variáveis de ambiente (o
     OM_TTL_MIN=360         minutos que uma resposta vale (padrão 360)
     OM_ORCAMENTO_DIA=7000  máximo de "chamadas" ao Open-Meteo por dia (a cota gratuita é 10.000)
     OM_IP_POR_HORA=60      pedidos novos por visitante por hora
+    PREVISAO_PROPRIA=0     desliga a previsão própria (GFS/NOAA) e usa só o Open-Meteo
     OM_API_KEY=...         chave do plano pago do Open-Meteo (usa o servidor dedicado deles; necessária para uso comercial)
 
 Fonte dos dados: GOES-R Series GLM L2 LCFA, NOAA/NCEI (acesso livre).
@@ -51,6 +52,11 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UTC = timezone.utc
+try:                                   # previsão própria (GFS/NOAA): opcional, precisa de eccodes numpy tzdata
+    import previsao_propria as PROPRIA
+except Exception as _e:                # sem as bibliotecas: tudo continua indo ao Open-Meteo
+    PROPRIA = None
+    print("previsão própria desligada (%s: %s)" % (type(_e).__name__, _e), flush=True)
 PREFIXO = "GLM-L2-LCFA"
 NS = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 # América do Sul (mesma área do mapa)
@@ -314,7 +320,12 @@ def validar_consulta(qs):
     canon = urllib.parse.urlencode(itens, safe=",/", quote_via=urllib.parse.quote)
     peso = len(lats) * max(1, math.ceil(nvars / 10))
     url = OM_BASE + "/v1/forecast?" + canon + ("&apikey=" + urllib.parse.quote(OM_API_KEY) if OM_API_KEY else "")
-    return True, (canon, url, peso)
+    info = {
+        "lats": [float(x) for x in q["latitude"][0].split(",")], "lons": [float(x) for x in q["longitude"][0].split(",")],
+        "hourly": q["hourly"][0].split(",") if "hourly" in q else [], "daily": "daily" in q, "current": "current" in q,
+        "forecast_days": int(fd), "tz": tz,
+    }
+    return True, (canon, url, peso, info)
 
 
 class CacheOpenMeteo:
@@ -386,8 +397,8 @@ class CacheOpenMeteo:
             self._ritmo(peso)
             st, corpo = self.upstream(url)
             for espera in (4, 12):   # recusa (429), falha de rede ou erro 5xx: tenta de novo com espera
-                if st == 200 or st in (400, 401, 403, 404):
-                    break
+                if st == 200 or st in (400, 401, 403, 404) or (st == 429 and b"Daily" in corpo):
+                    break           # erro que não adianta repetir (a cota do dia acabou: só volta amanhã)
                 self.dormir(espera)
                 st, corpo = self.upstream(url)
             if st == 200 and corpo[:1] in (b"{", b"["):
@@ -399,7 +410,8 @@ class CacheOpenMeteo:
                         for k in sorted(self.itens, key=lambda k: self.itens[k]["t"])[:60]:
                             self.itens.pop(k, None)
             else:
-                self.pausa_ate = time.time() + 60   # não insiste por 1 minuto: os visitantes vão direto ao Open-Meteo nesse intervalo
+                diaria = st == 429 and b"Daily" in corpo
+                self.pausa_ate = time.time() + (1800 if diaria else 60)   # não insiste: os visitantes vão direto ao Open-Meteo nesse intervalo
                 self.ultimo_erro = "Open-Meteo respondeu %s %s" % (st or "(sem resposta)", corpo.decode("utf-8", "replace")[:150])
                 log("aviso: %s · pedido de %d pontos" % (self.ultimo_erro, peso))
         finally:
@@ -419,7 +431,14 @@ class CacheOpenMeteo:
         ok, res = validar_consulta(qs)
         if not ok:
             return self._erro(400, res)
-        chave, url, peso = res
+        chave, url, peso, info = res
+        if PROPRIA is not None:             # 1º: tenta responder com a previsão própria (sem gastar nenhuma chamada)
+            try:
+                if PROPRIA.pode(info):
+                    corpo, gz = PROPRIA.responder(info)
+                    return {"status": 200, "json": corpo, "gz": gz, "cache": "OWN"}
+            except Exception as e:
+                log("aviso: previsão própria falhou, usando o Open-Meteo (%s: %s)" % (type(e).__name__, e))
         agora, dono, ev = time.time(), False, None
         with self.lock:
             it = self.itens.get(chave)
@@ -444,7 +463,7 @@ class CacheOpenMeteo:
         elif ev is not None:
             ev.wait(120)                    # outro visitante já está buscando a mesma coisa
         elif pausado:
-            return self._erro(503, "Open-Meteo recusou há instantes; nova tentativa em até 1 minuto (" + self.ultimo_erro + ")")
+            return self._erro(503, "Open-Meteo recusou o pedido; o servidor espera um pouco antes de tentar de novo (" + self.ultimo_erro + ")")
         else:
             return self._erro(429, "limite de consultas atingido; tente de novo em alguns minutos")
         with self.lock:
@@ -542,6 +561,9 @@ def main():
     c = Coletor(a.bucket, a.janela, saida, a.completo)
     if not a.sem_servidor and not a.uma_vez:
         inicia_servidor(a.host, a.porta)
+    if PROPRIA is not None and not a.uma_vez and not a.sem_servidor:
+        PROPRIA.iniciar()
+        log("previsão própria (GFS/NOAA) ligada: o 1º download leva alguns minutos")
     log("coletando raios do %s · janela %d min · Ctrl+C para parar" % (a.bucket, a.janela))
     while True:
         t0 = time.time()

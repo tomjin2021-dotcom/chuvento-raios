@@ -1,2 +1,4 @@
 netCDF4
 numpy
+eccodes
+tzdata
