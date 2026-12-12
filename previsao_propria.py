@@ -26,6 +26,12 @@ import numpy as np
 
 import gfs_modelo as gfs
 
+try:                                       # ECMWF (dados abertos): melhor modelo; o GFS fica como reserva e para chegar mais cedo
+    import fonte_ecmwf as ecmwf
+except Exception as _e:
+    ecmwf = None
+    print("fonte ECMWF desligada (%s: %s)" % (type(_e).__name__, _e), flush=True)
+
 UTC = timezone.utc
 HORAS = 84                                   # até quantas horas à frente (cobre 3 dias locais mesmo com o ciclo de ontem)
 RETER_S = int(os.environ.get("GFS_RETER_H", "18")) * 3600
@@ -47,27 +53,43 @@ class Armazem:
         self.lock = threading.Lock()
         self.lat = self.lon = None
         self.campos = {n: {} for n in gfs.CAMPOS}      # nome -> {época_s: matriz float16}
-        self.ciclo = 0
+        self.origem = {}                                # época_s -> (ciclo, prioridade da fonte, nome da fonte)
+        self.ciclos = {}                                # nome da fonte -> último ciclo incorporado
         self.atualizado = 0
 
     def pronto(self):
         return self.lat is not None and len(self.campos["t2m"]) >= 4
 
-    def incorporar(self, d):
-        """Junta um ciclo novo: cada horário vale o dado do ciclo mais recente; os mais antigos ficam para cobrir o começo do dia."""
+    def incorporar(self, d, fonte="gfs", prioridade=1):
+        """Cada horário fica com o dado do ciclo mais recente; no mesmo ciclo, a fonte de maior prioridade (ECMWF) vence.
+        Os horários antigos ficam guardados para cobrir desde a meia-noite local."""
         with self.lock:
             self.lat, self.lon = d["lat"], d["lon"]
-            for nome in gfs.CAMPOS:
-                for i, ts in enumerate(d["tempos"]):
-                    ts = int(ts)
+            ciclo = int(d["ciclo"])
+            for i, ts in enumerate(d["tempos"]):
+                ts = int(ts)
+                antigo = self.origem.get(ts)
+                if antigo is not None and (ciclo, prioridade) <= (antigo[0], antigo[1]):
+                    continue                             # já tenho algo igual ou melhor para esse horário
+                for nome in gfs.CAMPOS:
                     if nome == "prate" and i == 0 and ts in self.campos[nome]:
-                        continue                     # a chuva do horário 0 é só uma cópia: mantém a do ciclo anterior
+                        continue                         # a chuva do horário 0 é só uma cópia: mantém a que já existe
                     self.campos[nome][ts] = np.array(d[nome][i])
-                limite = time.time() - RETER_S
-                for ts in [t for t in self.campos[nome] if t < limite]:
-                    del self.campos[nome][ts]
-            self.ciclo = int(d["ciclo"])
+                self.origem[ts] = (ciclo, prioridade, fonte)
+            limite = time.time() - RETER_S
+            for ts in [t for t in self.origem if t < limite]:
+                self.origem.pop(ts, None)
+                for nome in gfs.CAMPOS:
+                    self.campos[nome].pop(ts, None)
+            self.ciclos[fonte] = ciclo
             self.atualizado = time.time()
+
+    def resumo(self):
+        with self.lock:
+            fontes = {}
+            for _, (_, _, f) in self.origem.items():
+                fontes[f] = fontes.get(f, 0) + 1
+            return fontes
 
     def cobre(self, lats, lons):
         la, lo = self.lat, self.lon
@@ -171,23 +193,35 @@ def responder(info, agora=None):
 
 # ---------------------------------------------------------------- atualização automática
 class Atualizador(threading.Thread):
+    """A cada 20 min confere se saiu um ciclo novo em cada fonte (ECMWF e GFS) e incorpora."""
+
     def __init__(self):
         super().__init__(daemon=True)
+        self.fontes = []
+        if ecmwf is not None:
+            self.fontes.append(("ecmwf", 2, ecmwf))
+        self.fontes.append(("gfs", 1, gfs))
+
+    def atualizar(self, nome, prioridade, mod):
+        passos = list(range(0, HORAS + 1, 3))
+        ciclo = mod.achar_ciclo(passos[-1])
+        ts = int(ciclo.timestamp())
+        if ARMAZEM.ciclos.get(nome) == ts:
+            return
+        dados = mod.montar(ciclo, passos)
+        ARMAZEM.incorporar(dados, nome, prioridade)
+        del dados
+        gfs.log("previsão própria atualizada: %s · ciclo %s · origem dos horários: %s" % (nome.upper(), ciclo.strftime("%d/%m %Hz"), ARMAZEM.resumo()))
 
     def run(self):
         while True:
             espera = 1200
-            try:
-                passos = list(range(0, HORAS + 1, 3))
-                ciclo = gfs.achar_ciclo(passos[-1])
-                if int(ciclo.timestamp()) != ARMAZEM.ciclo:
-                    dados = gfs.montar(ciclo, passos)
-                    ARMAZEM.incorporar(dados)
-                    del dados
-                    gfs.log("previsão própria atualizada: ciclo %s" % ciclo.strftime("%d/%m %Hz"))
-            except Exception as e:
-                gfs.log("aviso: falha ao atualizar o GFS (%s: %s)" % (type(e).__name__, e))
-                espera = 600
+            for nome, prioridade, mod in self.fontes:
+                try:
+                    self.atualizar(nome, prioridade, mod)
+                except Exception as e:
+                    gfs.log("aviso: falha ao atualizar %s (%s: %s)" % (nome.upper(), type(e).__name__, e))
+                    espera = 600
             time.sleep(espera)
 
 
