@@ -208,6 +208,10 @@ class Atualizador(threading.Thread):
         ts = int(ciclo.timestamp())
         if ARMAZEM.ciclos.get(nome) == ts:
             return
+        # fonte de menor prioridade (GFS): não baixa se uma de maior prioridade (ECMWF) já cobre este ciclo ou um mais novo
+        if any(p2 > prioridade and ARMAZEM.ciclos.get(n2, 0) >= ts for n2, p2, _ in self.fontes):
+            ARMAZEM.ciclos[nome] = ts
+            return
         dados = mod.montar(ciclo, passos)
         ARMAZEM.incorporar(dados, nome, prioridade)
         del dados
