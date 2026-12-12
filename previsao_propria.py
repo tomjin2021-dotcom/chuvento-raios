@@ -27,11 +27,11 @@ import numpy as np
 import gfs_modelo as gfs
 
 UTC = timezone.utc
-HORAS = 72                                   # até quantas horas à frente
+HORAS = 84                                   # até quantas horas à frente (cobre 3 dias locais mesmo com o ciclo de ontem)
 RETER_S = int(os.environ.get("GFS_RETER_H", "18")) * 3600
-VARS_PROPRIAS = {"wind_speed_10m", "wind_direction_10m", "temperature_2m", "precipitation", "weather_code", "cape", "cloud_cover", "pressure_msl"}
+VARS_PROPRIAS = {"wind_speed_10m", "wind_direction_10m", "temperature_2m", "precipitation", "weather_code", "cape", "cloud_cover", "pressure_msl", "precipitation_probability"}
 UNIDADES = {"time": "iso8601", "wind_speed_10m": "km/h", "wind_direction_10m": "°", "temperature_2m": "°C", "precipitation": "mm",
-            "weather_code": "wmo code", "cape": "J/kg", "cloud_cover": "%", "pressure_msl": "hPa"}
+            "weather_code": "wmo code", "cape": "J/kg", "cloud_cover": "%", "pressure_msl": "hPa", "precipitation_probability": "%"}
 
 
 def _fuso(nome):
@@ -81,7 +81,7 @@ def pode(info):
     """Este pedido pode ser respondido só com o modelo próprio?"""
     if info.get("daily") or info.get("current") or not info.get("hourly"):
         return False
-    if not set(info["hourly"]) <= VARS_PROPRIAS or info.get("forecast_days", 7) > 2:
+    if not set(info["hourly"]) <= VARS_PROPRIAS or info.get("forecast_days", 7) > 3:
         return False
     return ARMAZEM.pronto() and ARMAZEM.cobre(info["lats"], info["lons"])
 
@@ -91,6 +91,15 @@ def codigo_tempo(p, c, cape):
     cond = [(p >= 0.8) & (cape >= 1000), p >= 7.6, p >= 2.5, (p >= 0.5) & (cape >= 500), p >= 0.5, p >= 0.1, c < 15, c < 40, c < 75]
     val = [95, 65, 63, 80, 61, 51, 0, 1, 2]
     return np.select(cond, val, default=3)
+
+
+def probabilidade_chuva(chuva, nuv, cape):
+    """ESTIMATIVA (o GFS não dá probabilidade): a partir da chuva prevista (±1 h), das nuvens e do CAPE. Arredonda de 5 em 5."""
+    pad = np.pad(chuva, ((1, 1), (0, 0)), mode="edge")
+    r = np.maximum(np.maximum(pad[:-2], pad[1:-1]), pad[2:])
+    base = np.select([r >= 2.5, r >= 1.0, r >= 0.5, r >= 0.2, r >= 0.1, r >= 0.03, r >= 0.01], [90, 80, 70, 55, 45, 30, 20], 0)
+    extra = np.where((base < 45) & (nuv >= 80) & (cape >= 500), 15, 0) + np.where((base < 45) & (nuv >= 90), 5, 0)
+    return np.round(np.clip(base + extra, 0, 100) / 5) * 5
 
 
 def responder(info, agora=None):
@@ -141,15 +150,16 @@ def responder(info, agora=None):
     serie = {
         "wind_speed_10m": vel, "wind_direction_10m": dire, "temperature_2m": temp, "precipitation": chuva,
         "weather_code": codigo_tempo(chuva, nuv, cape), "cape": cape, "cloud_cover": nuv, "pressure_msl": pres,
+        "precipitation_probability": probabilidade_chuva(chuva, nuv, cape),
     }
-    casas = {"weather_code": 0, "cape": 0, "cloud_cover": 0, "wind_direction_10m": 0, "precipitation": 2}
+    casas = {"weather_code": 0, "cape": 0, "cloud_cover": 0, "wind_direction_10m": 0, "precipitation": 2, "precipitation_probability": 0}
     ms = round((time.time() - t_ini) * 1000, 2)
     saida = []
     for k in range(n):
         horario = {"time": rotulos}
         for nome in info["hourly"]:
             col = np.nan_to_num(np.round(serie[nome][:, k], casas.get(nome, 1)), nan=0.0)
-            horario[nome] = [int(x) for x in col] if nome in ("weather_code", "cape", "cloud_cover", "wind_direction_10m") else col.tolist()
+            horario[nome] = [int(x) for x in col] if nome in ("weather_code", "cape", "cloud_cover", "wind_direction_10m", "precipitation_probability") else col.tolist()
         saida.append({
             "latitude": round(float(lats[k]), 6), "longitude": round(float(lons[k]), 6), "generationtime_ms": ms,
             "utc_offset_seconds": desloc, "timezone": info.get("tz", "America/Sao_Paulo"), "timezone_abbreviation": "", "elevation": 0.0,
