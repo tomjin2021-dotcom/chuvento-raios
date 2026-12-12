@@ -57,6 +57,11 @@ try:                                   # previsão própria (GFS/NOAA): opcional
 except Exception as _e:                # sem as bibliotecas: tudo continua indo ao Open-Meteo
     PROPRIA = None
     print("previsão própria desligada (%s: %s)" % (type(_e).__name__, _e), flush=True)
+try:                                   # busca de cidades própria (GeoNames): opcional
+    import busca_cidades as BUSCA
+except Exception as _e:
+    BUSCA = None
+    print("busca de cidades própria desligada (%s: %s)" % (type(_e).__name__, _e), flush=True)
 PREFIXO = "GLM-L2-LCFA"
 NS = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 # América do Sul (mesma área do mapa)
@@ -323,6 +328,7 @@ def validar_consulta(qs):
     info = {
         "lats": [float(x) for x in q["latitude"][0].split(",")], "lons": [float(x) for x in q["longitude"][0].split(",")],
         "hourly": q["hourly"][0].split(",") if "hourly" in q else [], "daily": "daily" in q, "current": "current" in q,
+        "daily_vars": q["daily"][0].split(",") if "daily" in q else [], "current_vars": q["current"][0].split(",") if "current" in q else [],
         "forecast_days": int(fd), "tz": tz,
     }
     return True, (canon, url, peso, info)
@@ -512,6 +518,14 @@ class Servidor(BaseHTTPRequestHandler):
             if "gzip" in self.headers.get("Accept-Encoding", ""):
                 return self._responde(200, r["gz"], gz=True, extra=extra, cache="public, max-age=300")
             return self._responde(200, r["json"], extra=extra, cache="public, max-age=300")
+        if caminho == "/busca":
+            if so_cabecalho:
+                return self._responde(200, b"", so_cabecalho=True)
+            if BUSCA is None or not BUSCA.INDICE["pronto"]:
+                return self._responde(503, b'{"carregando":true}', cache="no-store")
+            q = urllib.parse.parse_qs(self.path.partition("?")[2]).get("q", [""])[0][:60]
+            corpo = json.dumps({"results": BUSCA.buscar(q)}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return self._responde(200, corpo, cache="public, max-age=3600")
         if caminho in ("/", "/saude"):
             return self._responde(200, b"ok", "text/plain", so_cabecalho=so_cabecalho)
         self._responde(404, b"nao encontrado", "text/plain", so_cabecalho=so_cabecalho)
@@ -561,6 +575,8 @@ def main():
     c = Coletor(a.bucket, a.janela, saida, a.completo)
     if not a.sem_servidor and not a.uma_vez:
         inicia_servidor(a.host, a.porta)
+    if BUSCA is not None and not a.uma_vez and not a.sem_servidor:
+        BUSCA.iniciar(log)
     if PROPRIA is not None and not a.uma_vez and not a.sem_servidor:
         PROPRIA.iniciar()
         log("previsão própria (GFS/NOAA) ligada: o 1º download leva alguns minutos")

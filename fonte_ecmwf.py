@@ -28,7 +28,10 @@ import gfs_modelo as gfs
 UTC = timezone.utc
 RAIZES = ["https://data.ecmwf.int/forecasts", "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"]
 # nome ECMWF -> nome interno (os mesmos do gfs_modelo.CAMPOS)
-PARAMS = {"10u": "u10", "10v": "v10", "2t": "t2m", "tp": "tp", "tcc": "tcc", "mucape": "cape", "msl": "msl"}
+PARAMS = {"10u": "u10", "10v": "v10", "2t": "t2m", "2d": "d2m", "tp": "tp", "tcc": "tcc", "mucape": "cape", "msl": "msl"}
+# fonte "estendida": só o necessário para os dias 4 a 8 (temperatura, chuva, nuvens, CAPE), de 6 em 6 h, ciclos 00 e 12 UTC
+PARAMS_EXT = {"2t": "t2m", "tp": "tp", "tcc": "tcc", "mucape": "cape"}
+PASSOS_EXT = [84] + list(range(90, 193, 6))       # o 84 é só a âncora para calcular a chuva do primeiro período
 
 
 def base_url(raiz, ciclo, passo):
@@ -79,15 +82,16 @@ def escolher(itens, param):
     return None
 
 
-def baixar_passo(ciclo, passo):
+def baixar_passo(ciclo, passo, params=None):
     """Devolve (passo, {nome_interno: bytes ou None}) tentando cada servidor na ordem."""
+    params = params or PARAMS
     ultimo = None
     for raiz in RAIZES:
         try:
             url = base_url(raiz, ciclo, passo)
             itens = ler_indice(gfs.http(url + ".index").decode("utf-8", "replace"))
             saida = {}
-            for param, nome in PARAMS.items():
+            for param, nome in params.items():
                 r = escolher(itens, param)
                 if r is None:
                     saida[nome] = None
@@ -101,7 +105,7 @@ def baixar_passo(ciclo, passo):
 
 
 def converter(nome, a):
-    if nome == "t2m":
+    if nome in ("t2m", "d2m"):
         return a - 273.15        # K -> °C
     if nome == "tcc":
         return a * 100.0         # fração (0-1) -> %
@@ -110,19 +114,20 @@ def converter(nome, a):
     return a                      # u10, v10 (m/s), cape (J/kg), tp (m, acumulado)
 
 
-def montar(ciclo, passos, lote=4):
+def montar(ciclo, passos, lote=4, params=None):
     """Mesmo formato do gfs_modelo.montar(): dict com ciclo, tempos, lat, lon e os campos (T, lat, lon) em float16."""
     import numpy as np
+    params = params or PARAMS
     gfs.log("ECMWF · ciclo %s · baixando %d horários…" % (ciclo.strftime("%d/%m %Hz"), len(passos)))
     t0, mb = time.time(), 0.0
     lats = lons = None
-    pilha = {n: [] for n in PARAMS.values()}
+    pilha = {n: [] for n in params.values()}
     for ini in range(0, len(passos), lote):
         sub = passos[ini:ini + lote]
         with ThreadPoolExecutor(max_workers=lote) as ex:
-            resultados = list(ex.map(lambda p: baixar_passo(ciclo, p), sub))
+            resultados = list(ex.map(lambda p: baixar_passo(ciclo, p, params), sub))
         for passo, campos in resultados:
-            for nome in PARAMS.values():
+            for nome in params.values():
                 dados = campos[nome]
                 if dados is None:
                     pilha[nome].append(None)
@@ -156,6 +161,29 @@ def montar(ciclo, passos, lote=4):
                 saida[nome][0] = saida[nome][1]
     tempos = np.array([int((ciclo + timedelta(hours=p)).timestamp()) for p in passos], dtype="int64")
     return {"ciclo": int(ciclo.timestamp()), "tempos": tempos, "lat": lats, "lon": lons, **saida}
+
+
+def achar_ciclo_ext(ultimo_passo):
+    """Ciclo 00 ou 12 UTC mais recente que já tem o passo pedido (passos acima de 144 h só existem nesses ciclos)."""
+    t = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    t = t.replace(hour=12 if t.hour >= 12 else 0)
+    for _ in range(6):
+        for raiz in RAIZES:
+            if existe(base_url(raiz, t, ultimo_passo) + ".index"):
+                return t
+        t -= timedelta(hours=12)
+    raise RuntimeError("não achei nenhum ciclo 00/12 recente do ECMWF com passos longos")
+
+
+def montar_estendido(ciclo, passos=None):
+    """Só temperatura, chuva, nuvens e CAPE, de 6 em 6 h até ~8 dias. Descarta o 1º passo (âncora da chuva)."""
+    passos = passos or PASSOS_EXT
+    d = montar(ciclo, passos, lote=3, params=PARAMS_EXT)
+    for k, v in list(d.items()):
+        if k in ("ciclo", "lat", "lon"):
+            continue
+        d[k] = v[1:]
+    return d
 
 
 def main():

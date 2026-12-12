@@ -36,6 +36,7 @@ CAMPOS = {
     "u10": ("UGRD", "10 m above ground"),
     "v10": ("VGRD", "10 m above ground"),
     "t2m": ("TMP", "2 m above ground"),
+    "d2m": ("DPT", "2 m above ground"),
     "prate": ("PRATE", "surface"),
     "tcc": ("TCDC", "entire atmosphere"),
     "cape": ("CAPE", "surface"),
@@ -163,7 +164,7 @@ def recortar(lats, lons, v):
 
 
 def converter(nome, a):
-    if nome == "t2m":
+    if nome in ("t2m", "d2m"):
         return a - 273.15              # K -> °C
     if nome == "prate":
         return a * 3600.0              # kg/m²/s -> mm/h
